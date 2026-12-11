@@ -1,6 +1,14 @@
 import fs from 'fs/promises';
 import path from 'path';
-import { runInSandbox } from './sandboxRunner.js';
+import {
+  DEFAULT_MAX_OUTPUT_BYTES,
+  DEFAULT_MUTANT_TIMEOUT_MS,
+  DEFAULT_PIPELINE_MUTATION_BUDGET_MS,
+  normalizeMaxOutputBytes,
+  normalizeTimeoutMs,
+  runInSandbox,
+  truncateLogString,
+} from './sandboxRunner.js';
 
 export type MutationCategory =
   | 'operator'
@@ -24,6 +32,13 @@ export interface ExecutedMutantResult extends GeneratedMutant {
   killingTestName?: string;
   testOutput?: string;
   executionDurationMs: number;
+}
+
+export interface MutationExecutionOptions {
+  timeoutMs?: number;
+  totalBudgetMs?: number;
+  maxOutputBytes?: number;
+  maxMutantOutputBytes?: number;
 }
 
 const MUTATION_PATTERNS: Array<{
@@ -74,7 +89,7 @@ export function findMutantsInFile(
       trimmed.startsWith('/*') ||
       trimmed.startsWith('*') ||
       trimmed.startsWith('import ') ||
-      trimmed.startsWith('const ') && trimmed.includes('require(') ||
+      (trimmed.startsWith('const ') && trimmed.includes('require(')) ||
       trimmed.startsWith('module.exports') ||
       trimmed.length === 0
     ) {
@@ -109,12 +124,47 @@ export async function executeMutantsOnProject(
   workDir: string,
   mutantsToRun: GeneratedMutant[],
   testCommand: string = 'node --test',
-  timeoutMs: number = 5000
+  timeoutOrOptions: number | MutationExecutionOptions = DEFAULT_MUTANT_TIMEOUT_MS
 ): Promise<ExecutedMutantResult[]> {
+  const opts: MutationExecutionOptions =
+    typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+
+  const mutantTimeoutMs = normalizeTimeoutMs(opts.timeoutMs, DEFAULT_MUTANT_TIMEOUT_MS);
+  const totalBudgetMs = normalizeTimeoutMs(
+    opts.totalBudgetMs,
+    DEFAULT_PIPELINE_MUTATION_BUDGET_MS,
+    300_000
+  );
+  const maxOutputBytes = normalizeMaxOutputBytes(opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES);
+  const maxMutantOutputBytes = Math.max(128, Math.min(8192, opts.maxMutantOutputBytes ?? 1000));
+
   const results: ExecutedMutantResult[] = [];
+  const batchStart = Date.now();
 
   for (const mutant of mutantsToRun) {
-    const fullFilePath = path.join(workDir, mutant.filePath);
+    if (Date.now() - batchStart >= totalBudgetMs) {
+      results.push({
+        ...mutant,
+        status: 'timeout',
+        testOutput: `Skipped: cumulative mutation budget (${totalBudgetMs}ms) exceeded.`,
+        executionDurationMs: 0,
+      });
+      continue;
+    }
+
+    const resolvedRoot = path.resolve(workDir);
+    const fullFilePath = path.resolve(resolvedRoot, mutant.filePath);
+    const rel = path.relative(resolvedRoot, fullFilePath);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      results.push({
+        ...mutant,
+        status: 'error',
+        testOutput: `Blocked unsafe mutant path outside workspace: ${mutant.filePath}`,
+        executionDurationMs: 0,
+      });
+      continue;
+    }
+
     let originalFileContent = '';
 
     try {
@@ -128,11 +178,12 @@ export async function executeMutantsOnProject(
 
         await fs.writeFile(fullFilePath, mutatedFileContent, 'utf8');
 
-        // Run tests in sandbox on the mutated code
-        const execution = await runInSandbox(workDir, testCommand, timeoutMs);
+        // Run tests in sandbox on the mutated code with explicit timeout & output cap
+        const execution = await runInSandbox(workDir, testCommand, {
+          timeoutMs: mutantTimeoutMs,
+          maxOutputBytes,
+        });
 
-        // If tests FAILED -> mutant was KILLED
-        // If tests PASSED -> mutant SURVIVED
         let status: 'killed' | 'survived' | 'timeout' | 'error' = 'survived';
 
         if (execution.timedOut) {
@@ -143,29 +194,39 @@ export async function executeMutantsOnProject(
           status = 'survived';
         }
 
+        const combinedLog = execution.stdout || execution.stderr;
+        const truncatedOutput = truncateLogString(combinedLog, maxMutantOutputBytes);
+
         results.push({
           ...mutant,
           status,
-          killingTestName: status === 'killed' ? (execution.stdout.match(/✖\s+([^\n]+)/i)?.[1] || 'Test suite failure') : undefined,
-          testOutput: execution.stdout.slice(0, 500),
+          killingTestName:
+            status === 'killed'
+              ? execution.stdout.match(/✖\s+([^\n]+)/i)?.[1] || 'Test suite failure'
+              : undefined,
+          testOutput: truncatedOutput.text,
           executionDurationMs: execution.durationMs,
         });
       }
     } catch (err: any) {
+      const errTruncated = truncateLogString(err?.message || 'Unknown mutant error', maxMutantOutputBytes);
       results.push({
         ...mutant,
         status: 'error',
-        testOutput: err.message,
+        testOutput: errTruncated.text,
         executionDurationMs: 0,
       });
     } finally {
-      // Revert mutated file back to original immediately
+      // Revert mutated file back to original immediately without crashing the batch
       if (originalFileContent) {
-        await fs.writeFile(fullFilePath, originalFileContent, 'utf8');
+        try {
+          await fs.writeFile(fullFilePath, originalFileContent, 'utf8');
+        } catch {
+          // Ignore restore error during teardown
+        }
       }
     }
   }
 
   return results;
 }
-
