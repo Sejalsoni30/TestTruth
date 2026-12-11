@@ -21,6 +21,7 @@ import {
 } from './sandboxRunner.js';
 import { findMutantsInFile, executeMutantsOnProject, GeneratedMutant } from './mutationEngine.js';
 import { analyzeTestFile } from './weakAssertionAnalyzer.js';
+import { resolveSafePathWithinRoot, writeFileSafelyWithinRoot } from './archiveExtractorService.js';
 
 export interface AnalysisPipelineOptions {
   baselineTimeoutMs?: number;
@@ -28,16 +29,6 @@ export interface AnalysisPipelineOptions {
   totalMutationBudgetMs?: number;
   maxOutputBytes?: number;
   workDirBase?: string;
-}
-
-function resolveContainedWorkspacePath(workDir: string, relativePath: string): string {
-  const root = path.resolve(workDir);
-  const fullPath = path.resolve(root, relativePath);
-  const rel = path.relative(root, fullPath);
-  if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`Security Exception: File path "${relativePath}" escapes sandbox workspace.`);
-  }
-  return fullPath;
 }
 
 export async function executeProjectAnalysis(
@@ -86,9 +77,7 @@ export async function executeProjectAnalysis(
     const testFiles: Array<{ relativePath: string; content: string }> = [];
 
     for (const f of files) {
-      const fullPath = resolveContainedWorkspacePath(workDir, f.relativePath);
-      await fs.mkdir(path.dirname(fullPath), { recursive: true });
-      await fs.writeFile(fullPath, f.content, 'utf8');
+      await writeFileSafelyWithinRoot(workDir, f.relativePath, f.content);
 
       // Update file contentHash in DB if not set
       if (!f.contentHash) {
@@ -139,7 +128,7 @@ export async function executeProjectAnalysis(
     // Determine test command based on package.json scripts or framework
     let testCommand = 'node --test';
     try {
-      const pkgPath = resolveContainedWorkspacePath(workDir, 'package.json');
+      const pkgPath = await resolveSafePathWithinRoot(workDir, 'package.json');
       const pkgContent = await fs.readFile(pkgPath, 'utf8');
       const pkg = JSON.parse(pkgContent);
       if (pkg.scripts?.test && !pkg.scripts.test.includes('no test specified')) {

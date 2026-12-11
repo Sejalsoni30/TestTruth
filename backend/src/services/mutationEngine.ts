@@ -1,5 +1,4 @@
 import fs from 'fs/promises';
-import path from 'path';
 import {
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_MUTANT_TIMEOUT_MS,
@@ -9,6 +8,7 @@ import {
   runInSandbox,
   truncateLogString,
 } from './sandboxRunner.js';
+import { resolveSafePathWithinRoot, writeFileSafelyWithinRoot } from './archiveExtractorService.js';
 
 export type MutationCategory =
   | 'operator'
@@ -152,22 +152,11 @@ export async function executeMutantsOnProject(
       continue;
     }
 
-    const resolvedRoot = path.resolve(workDir);
-    const fullFilePath = path.resolve(resolvedRoot, mutant.filePath);
-    const rel = path.relative(resolvedRoot, fullFilePath);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-      results.push({
-        ...mutant,
-        status: 'error',
-        testOutput: `Blocked unsafe mutant path outside workspace: ${mutant.filePath}`,
-        executionDurationMs: 0,
-      });
-      continue;
-    }
-
+    let fullFilePath = '';
     let originalFileContent = '';
 
     try {
+      fullFilePath = await resolveSafePathWithinRoot(workDir, mutant.filePath);
       originalFileContent = await fs.readFile(fullFilePath, 'utf8');
       const lines = originalFileContent.split('\n');
 
@@ -176,7 +165,7 @@ export async function executeMutantsOnProject(
         lines[mutant.line - 1] = mutant.mutatedCodeSnippet;
         const mutatedFileContent = lines.join('\n');
 
-        await fs.writeFile(fullFilePath, mutatedFileContent, 'utf8');
+        await writeFileSafelyWithinRoot(workDir, mutant.filePath, mutatedFileContent);
 
         // Run tests in sandbox on the mutated code with explicit timeout & output cap
         const execution = await runInSandbox(workDir, testCommand, {
@@ -218,9 +207,9 @@ export async function executeMutantsOnProject(
       });
     } finally {
       // Revert mutated file back to original immediately without crashing the batch
-      if (originalFileContent) {
+      if (originalFileContent && fullFilePath) {
         try {
-          await fs.writeFile(fullFilePath, originalFileContent, 'utf8');
+          await writeFileSafelyWithinRoot(workDir, mutant.filePath, originalFileContent);
         } catch {
           // Ignore restore error during teardown
         }
