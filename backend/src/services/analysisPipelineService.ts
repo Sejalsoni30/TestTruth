@@ -7,14 +7,34 @@ import { Finding } from '../models/Finding.js';
 import { MutationResult } from '../models/MutationResult.js';
 import { ExecutionResult } from '../models/ExecutionResult.js';
 import { compareFileHashes, computeContentHash } from './fileHashService.js';
-import { checkDockerAvailability, runInSandbox } from './sandboxRunner.js';
+import {
+  DEFAULT_MAX_OUTPUT_BYTES,
+  DEFAULT_MUTANT_TIMEOUT_MS,
+  DEFAULT_PIPELINE_MUTATION_BUDGET_MS,
+  DEFAULT_SANDBOX_TIMEOUT_MS,
+  checkDockerAvailability,
+  cleanupWorkspaceDir,
+  normalizeMaxOutputBytes,
+  normalizeTimeoutMs,
+  runInSandbox,
+  truncateLogString,
+} from './sandboxRunner.js';
 import { findMutantsInFile, executeMutantsOnProject, GeneratedMutant } from './mutationEngine.js';
 import { analyzeTestFile } from './weakAssertionAnalyzer.js';
-import { writeFileSafelyWithinRoot } from './archiveExtractorService.js';
+import { resolveSafePathWithinRoot, writeFileSafelyWithinRoot } from './archiveExtractorService.js';
+
+export interface AnalysisPipelineOptions {
+  baselineTimeoutMs?: number;
+  mutantTimeoutMs?: number;
+  totalMutationBudgetMs?: number;
+  maxOutputBytes?: number;
+  workDirBase?: string;
+}
 
 export async function executeProjectAnalysis(
   runId: string,
-  forceFullRun: boolean = false
+  forceFullRun: boolean = false,
+  options?: AnalysisPipelineOptions
 ): Promise<void> {
   const run = await AnalysisRun.findById(runId);
   if (!run) throw new Error('Analysis run not found');
@@ -23,11 +43,30 @@ export async function executeProjectAnalysis(
   const project = await Project.findById(projectId);
   if (!project) throw new Error('Project not found');
 
+  const baselineTimeoutMs = normalizeTimeoutMs(
+    options?.baselineTimeoutMs,
+    DEFAULT_SANDBOX_TIMEOUT_MS
+  );
+  const mutantTimeoutMs = normalizeTimeoutMs(
+    options?.mutantTimeoutMs,
+    DEFAULT_MUTANT_TIMEOUT_MS
+  );
+  const totalMutationBudgetMs = normalizeTimeoutMs(
+    options?.totalMutationBudgetMs,
+    DEFAULT_PIPELINE_MUTATION_BUDGET_MS,
+    300_000
+  );
+  const maxOutputBytes = normalizeMaxOutputBytes(
+    options?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES
+  );
+
   const startTime = Date.now();
-  const workDir = path.join(process.cwd(), 'temp', `sandbox_${run._id}_${Date.now()}`);
-  await fs.mkdir(workDir, { recursive: true });
+  const baseTempDir = options?.workDirBase || path.join(process.cwd(), 'temp');
+  const workDir = path.join(baseTempDir, `sandbox_${run._id}_${Date.now()}`);
 
   try {
+    await fs.mkdir(workDir, { recursive: true });
+
     // 1. Fetch project files and write to sandbox
     const files = await SourceFile.find({ projectId });
     if (files.length === 0) {
@@ -89,7 +128,7 @@ export async function executeProjectAnalysis(
     // Determine test command based on package.json scripts or framework
     let testCommand = 'node --test';
     try {
-      const pkgPath = path.join(workDir, 'package.json');
+      const pkgPath = await resolveSafePathWithinRoot(workDir, 'package.json');
       const pkgContent = await fs.readFile(pkgPath, 'utf8');
       const pkg = JSON.parse(pkgContent);
       if (pkg.scripts?.test && !pkg.scripts.test.includes('no test specified')) {
@@ -103,9 +142,15 @@ export async function executeProjectAnalysis(
       testCommand = 'node --test';
     }
 
-    const baselineExecution = await runInSandbox(workDir, testCommand, 10000);
+    const baselineExecution = await runInSandbox(workDir, testCommand, {
+      timeoutMs: baselineTimeoutMs,
+      maxOutputBytes,
+    });
 
-    // Save Execution Result
+    const boundedStdout = truncateLogString(baselineExecution.stdout, maxOutputBytes);
+    const boundedStderr = truncateLogString(baselineExecution.stderr, maxOutputBytes);
+
+    // Save Execution Result with bounded logs and explicit timeout metadata
     await ExecutionResult.create({
       runId: run._id,
       projectId: project._id,
@@ -113,19 +158,29 @@ export async function executeProjectAnalysis(
       command: baselineExecution.command,
       exitCode: baselineExecution.exitCode,
       durationMs: baselineExecution.durationMs,
-      stdout: baselineExecution.stdout,
-      stderr: baselineExecution.stderr,
+      stdout: boundedStdout.text,
+      stderr: boundedStderr.text,
       totalTests: baselineExecution.totalTests,
       passedTests: baselineExecution.passedTests,
       failedTests: baselineExecution.failedTests,
       timedOut: baselineExecution.timedOut,
       isolationMetadata: {
         memoryLimitMb: 512,
-        timeoutLimitMs: 10000,
+        timeoutLimitMs: baselineTimeoutMs,
         networkIsolated: true,
         environmentSanitized: true,
       },
     });
+
+    if (baselineExecution.timedOut) {
+      run.executionSandbox = {
+        type: run.dockerAvailable ? 'docker' : 'process_isolated',
+        durationMs: Date.now() - startTime,
+        exitCode: baselineExecution.exitCode,
+        timedOut: true,
+      };
+      throw new Error(`Baseline test suite execution timed out after ${baselineTimeoutMs}ms.`);
+    }
 
     // 4. Stage 2: Mutating
     run.progressStage = 'mutating';
@@ -144,13 +199,12 @@ export async function executeProjectAnalysis(
       }
     }
 
-    // Execute generated mutants in sandbox
-    const executedMutantResults = await executeMutantsOnProject(
-      workDir,
-      mutantsToExecute,
-      testCommand,
-      5000
-    );
+    // Execute generated mutants in sandbox with per-mutant timeout, cumulative budget, and log limits
+    const executedMutantResults = await executeMutantsOnProject(workDir, mutantsToExecute, testCommand, {
+      timeoutMs: mutantTimeoutMs,
+      totalBudgetMs: totalMutationBudgetMs,
+      maxOutputBytes,
+    });
 
     // Save new mutation results
     for (const m of executedMutantResults) {
@@ -285,17 +339,19 @@ export async function executeProjectAnalysis(
     await project.save();
   } catch (err: any) {
     console.error('[AnalysisPipeline] Execution failed:', err);
+    const boundedErr = truncateLogString(err?.message || 'Analysis execution failed', 4096).text;
     run.status = 'failed';
     run.progressStage = 'failed';
-    run.progressMessage = `Run failed: ${err.message}`;
-    run.errorMessage = err.message;
-    await run.save();
-  } finally {
-    // Clean up temporary workspace directory
+    run.progressMessage = `Run failed: ${boundedErr}`;
+    run.errorMessage = boundedErr;
+    run.completedAt = new Date();
     try {
-      await fs.rm(workDir, { recursive: true, force: true });
-    } catch {
-      // ignore directory cleanup error
+      await run.save();
+    } catch (saveErr) {
+      console.error('[AnalysisPipeline] Failed to persist run failure state:', saveErr);
     }
+  } finally {
+    // Guaranteed cleanup of temporary workspace directory even on hung/failing runs
+    await cleanupWorkspaceDir(workDir);
   }
 }
