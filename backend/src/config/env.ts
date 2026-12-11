@@ -1,8 +1,28 @@
 import dotenv from 'dotenv';
+import os from 'os';
 import path from 'path';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 dotenv.config(); // fallback to local .env
+
+export function isServerlessRuntime(): boolean {
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.NETLIFY
+  );
+}
+
+/**
+ * Returns a writable directory for temporary upload staging and sandbox runs.
+ * Serverless runtimes mount the deployment bundle read-only, so os.tmpdir() is used there.
+ */
+export function getWritableTempRoot(): string {
+  if (isServerlessRuntime()) {
+    return path.join(os.tmpdir(), 'testtruth-temp');
+  }
+  return path.join(process.cwd(), 'temp');
+}
 
 export const ENV = {
   PORT: parseInt(process.env.PORT || '5000', 10),

@@ -8,6 +8,7 @@ import { AnalysisRun } from '../models/AnalysisRun.js';
 import { Finding } from '../models/Finding.js';
 import { MutationResult } from '../models/MutationResult.js';
 import { AuthRequest } from '../middleware/auth.js';
+import { getWritableTempRoot } from '../config/env.js';
 import { computeContentHash } from '../services/fileHashService.js';
 import {
   ALLOWED_TEXT_EXTENSIONS,
@@ -250,7 +251,7 @@ export async function uploadProjectFiles(req: AuthRequest, res: Response): Promi
   }
 
   // Containment root used to validate normalized archive paths before any persistence or disk write
-  const stagingRoot = path.join(process.cwd(), 'temp', `upload_${project._id}_${Date.now()}`);
+  const stagingRoot = path.join(getWritableTempRoot(), `upload_${project._id}_${Date.now()}`);
 
   try {
     const preparedFiles: PreparedSourceFile[] = [];

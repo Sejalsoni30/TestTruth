@@ -22,6 +22,7 @@ import {
 import { findMutantsInFile, executeMutantsOnProject, GeneratedMutant } from './mutationEngine.js';
 import { analyzeTestFile } from './weakAssertionAnalyzer.js';
 import { resolveSafePathWithinRoot, writeFileSafelyWithinRoot } from './archiveExtractorService.js';
+import { getWritableTempRoot } from '../config/env.js';
 
 export interface AnalysisPipelineOptions {
   baselineTimeoutMs?: number;
@@ -61,7 +62,7 @@ export async function executeProjectAnalysis(
   );
 
   const startTime = Date.now();
-  const baseTempDir = options?.workDirBase || path.join(process.cwd(), 'temp');
+  const baseTempDir = options?.workDirBase || getWritableTempRoot();
   const workDir = path.join(baseTempDir, `sandbox_${run._id}_${Date.now()}`);
 
   try {

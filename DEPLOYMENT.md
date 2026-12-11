@@ -4,15 +4,23 @@ TestTruth can be deployed in under 2 minutes using any of the following platform
 
 ---
 
-## Option 1: Vercel (Frontend) + Render / Railway (Backend) — Recommended
+## Option 1: Full-Stack Vercel Deployment (Recommended)
 
-### 1. Deploy Frontend on Vercel
+### Single-Project Vercel Setup (Frontend + `/api` Serverless Backend)
 1. Go to [vercel.com/new](https://vercel.com/new).
 2. Connect your GitHub account and select repository: `Sejalsoni30/TestTruth`.
-3. Set **Root Directory** to: `frontend`
-4. Set **Build Command**: `npm run build`
-5. Set **Output Directory**: `dist`
-6. Click **Deploy**. Vercel will automatically configure SPA client routing via `frontend/vercel.json`.
+3. Keep **Root Directory** as `.` (repository root) so Vercel uses the root `vercel.json` and `api/index.js`.
+4. Add **Environment Variables** in Vercel Project Settings:
+   - `MONGO_URI`: your MongoDB Atlas connection string (`mongodb+srv://...`)
+   - `JWT_SECRET`: a random secret key (32+ characters)
+5. Click **Deploy**. `/api/*` requests route to `api/index.js` (`backend/src/vercel.ts`), and SPA routes fall back to `frontend/dist/index.html`.
+
+### Split Deployment: Vercel (Frontend Only) + Render / Railway (Backend)
+If you prefer hosting the Node backend on Render/Railway and setting Vercel **Root Directory** to `frontend`:
+1. Deploy the backend first (see Render/Railway below) and copy its public URL (e.g. `https://testtruth-backend.onrender.com`).
+2. In Vercel Project Settings -> **Environment Variables**, set:
+   - `VITE_API_URL=https://testtruth-backend.onrender.com`
+3. Set **Root Directory** to `frontend`, **Build Command** to `npm run build`, **Output Directory** to `dist`, and redeploy so Vite bundles `VITE_API_URL`.
 
 ---
 
