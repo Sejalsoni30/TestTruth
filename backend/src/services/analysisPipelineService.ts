@@ -270,10 +270,17 @@ export async function executeProjectAnalysis(
       for (const f of fileFindings) {
         if (f.ruleId === 'TEST-NO-ASSERTION') {
           runOnlyTestsCount++;
-        } else if (f.ruleId === 'TEST-SHALLOW-TRUTHINESS' || f.ruleId === 'TEST-TAUTOLOGY') {
-          weakAssertionsCount++;
         } else if (f.ruleId === 'TEST-MISSING-EXCEPTION') {
           missingScenariosCount++;
+        } else if (
+          f.classification === 'Weak assertion' ||
+          f.ruleId === 'TEST-SHALLOW-TRUTHINESS' ||
+          f.ruleId === 'TEST-TAUTOLOGY' ||
+          f.ruleId === 'TEST-EMPTY-ASSERTION' ||
+          f.ruleId === 'TEST-SNAPSHOT-ONLY' ||
+          f.ruleId === 'TEST-OBJECT-TRUTHINESS'
+        ) {
+          weakAssertionsCount++;
         }
 
         await Finding.create({

@@ -1,0 +1,9 @@
+{
+  "name": "weak-assertion-patterns",
+  "version": "1.0.0",
+  "description": "Sample JS project illustrating empty expectations, snapshot-only checks, object truthiness, tautologies, and valid concrete assertions",
+  "main": "src/profileService.js",
+  "scripts": {
+    "test": "node --test"
+  }
+}
