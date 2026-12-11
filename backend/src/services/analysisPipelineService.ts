@@ -10,6 +10,7 @@ import { compareFileHashes, computeContentHash } from './fileHashService.js';
 import { checkDockerAvailability, runInSandbox } from './sandboxRunner.js';
 import { findMutantsInFile, executeMutantsOnProject, GeneratedMutant } from './mutationEngine.js';
 import { analyzeTestFile } from './weakAssertionAnalyzer.js';
+import { writeFileSafelyWithinRoot } from './archiveExtractorService.js';
 
 export async function executeProjectAnalysis(
   runId: string,
@@ -37,9 +38,7 @@ export async function executeProjectAnalysis(
     const testFiles: Array<{ relativePath: string; content: string }> = [];
 
     for (const f of files) {
-      const fullPath = path.join(workDir, f.relativePath);
-      await fs.mkdir(path.dirname(fullPath), { recursive: true });
-      await fs.writeFile(fullPath, f.content, 'utf8');
+      await writeFileSafelyWithinRoot(workDir, f.relativePath, f.content);
 
       // Update file contentHash in DB if not set
       if (!f.contentHash) {

@@ -1,6 +1,6 @@
 import fs from 'fs/promises';
-import path from 'path';
 import { runInSandbox } from './sandboxRunner.js';
+import { resolveSafePathWithinRoot, writeFileSafelyWithinRoot } from './archiveExtractorService.js';
 
 export type MutationCategory =
   | 'operator'
@@ -114,10 +114,11 @@ export async function executeMutantsOnProject(
   const results: ExecutedMutantResult[] = [];
 
   for (const mutant of mutantsToRun) {
-    const fullFilePath = path.join(workDir, mutant.filePath);
+    let fullFilePath = '';
     let originalFileContent = '';
 
     try {
+      fullFilePath = await resolveSafePathWithinRoot(workDir, mutant.filePath);
       originalFileContent = await fs.readFile(fullFilePath, 'utf8');
       const lines = originalFileContent.split('\n');
 
@@ -126,7 +127,7 @@ export async function executeMutantsOnProject(
         lines[mutant.line - 1] = mutant.mutatedCodeSnippet;
         const mutatedFileContent = lines.join('\n');
 
-        await fs.writeFile(fullFilePath, mutatedFileContent, 'utf8');
+        await writeFileSafelyWithinRoot(workDir, mutant.filePath, mutatedFileContent);
 
         // Run tests in sandbox on the mutated code
         const execution = await runInSandbox(workDir, testCommand, timeoutMs);
@@ -160,8 +161,8 @@ export async function executeMutantsOnProject(
       });
     } finally {
       // Revert mutated file back to original immediately
-      if (originalFileContent) {
-        await fs.writeFile(fullFilePath, originalFileContent, 'utf8');
+      if (originalFileContent && fullFilePath) {
+        await writeFileSafelyWithinRoot(workDir, mutant.filePath, originalFileContent);
       }
     }
   }

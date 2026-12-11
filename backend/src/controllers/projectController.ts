@@ -2,15 +2,21 @@ import { Response } from 'express';
 import { z } from 'zod';
 import mongoose from 'mongoose';
 import path from 'path';
-import fs from 'fs/promises';
 import { Project } from '../models/Project.js';
 import { SourceFile } from '../models/SourceFile.js';
 import { AnalysisRun } from '../models/AnalysisRun.js';
 import { Finding } from '../models/Finding.js';
 import { MutationResult } from '../models/MutationResult.js';
 import { AuthRequest } from '../middleware/auth.js';
-import { validateAndExtractZip } from '../utils/zipValidator.js';
 import { computeContentHash } from '../services/fileHashService.js';
+import {
+  ALLOWED_TEXT_EXTENSIONS,
+  ArchiveValidationError,
+  DEFAULT_ARCHIVE_LIMITS,
+  shouldIgnoreRelativePath,
+  validateAndExtractArchive,
+  validateRelativeArchivePath,
+} from '../services/archiveExtractorService.js';
 
 const createProjectSchema = z.object({
   name: z.string().min(2, 'Project name must be at least 2 characters').max(60),
@@ -22,6 +28,55 @@ const createProjectSchema = z.object({
 const deleteProjectSchema = z.object({
   confirmProjectName: z.string().min(1, 'Please confirm project name'),
 });
+
+interface PreparedSourceFile {
+  projectId: mongoose.Types.ObjectId;
+  relativePath: string;
+  fileType: 'source' | 'test' | 'config' | 'other';
+  language: 'javascript' | 'typescript';
+  content: string;
+  contentHash: string;
+  sizeBytes: number;
+}
+
+function classifyUploadedFile(
+  relativePath: string
+): { fileType: 'source' | 'test' | 'config' | 'other'; language: 'javascript' | 'typescript' } {
+  const ext = path.extname(relativePath).toLowerCase();
+  const isTs = ext === '.ts' || ext === '.tsx';
+  const isJs = ext === '.js' || ext === '.jsx' || ext === '.mjs' || ext === '.cjs';
+
+  let fileType: 'source' | 'test' | 'config' | 'other' = 'other';
+  if (
+    relativePath.includes('.test.') ||
+    relativePath.includes('.spec.') ||
+    relativePath.includes('__tests__') ||
+    relativePath.includes('tests/')
+  ) {
+    fileType = 'test';
+  } else if (isTs || isJs) {
+    fileType = 'source';
+  } else if (relativePath.includes('config') || ext === '.json' || ext === '.jsonc') {
+    fileType = 'config';
+  }
+
+  return {
+    fileType,
+    language: isTs ? 'typescript' : 'javascript',
+  };
+}
+
+function isZipUpload(file: Express.Multer.File): boolean {
+  const lowerName = (file.originalname || '').toLowerCase();
+  const mime = (file.mimetype || '').toLowerCase();
+  return (
+    lowerName.endsWith('.zip') ||
+    mime === 'application/zip' ||
+    mime === 'application/x-zip-compressed' ||
+    mime === 'application/x-zip' ||
+    mime === 'multipart/x-zip'
+  );
+}
 
 export async function createProject(req: AuthRequest, res: Response): Promise<void> {
   const { name, description, framework, language } = createProjectSchema.parse(req.body);
@@ -124,6 +179,52 @@ export async function deleteProject(req: AuthRequest, res: Response): Promise<vo
   });
 }
 
+function registerValidatedSourceFile(
+  projectId: mongoose.Types.ObjectId,
+  relativePath: string,
+  content: string,
+  sizeBytes: number,
+  seenPathsLower: Set<string>,
+  seenDirPathsLower: Set<string>,
+  preparedFiles: PreparedSourceFile[],
+  counters: { sourceFilesCount: number; testFilesCount: number }
+): void {
+  const lowerRel = relativePath.toLowerCase();
+  if (seenPathsLower.has(lowerRel) || seenDirPathsLower.has(lowerRel)) {
+    throw new ArchiveValidationError(
+      `Upload contains duplicate or conflicting file path "${relativePath}".`,
+      'DUPLICATE_ENTRY'
+    );
+  }
+
+  const segments = relativePath.split('/');
+  for (let i = 1; i < segments.length; i++) {
+    const ancestorLower = segments.slice(0, i).join('/').toLowerCase();
+    if (seenPathsLower.has(ancestorLower)) {
+      throw new ArchiveValidationError(
+        `Upload path conflict: "${segments.slice(0, i).join('/')}" cannot be both a file and a directory.`,
+        'DUPLICATE_ENTRY'
+      );
+    }
+    seenDirPathsLower.add(ancestorLower);
+  }
+  seenPathsLower.add(lowerRel);
+
+  const { fileType, language } = classifyUploadedFile(relativePath);
+  if (fileType === 'test') counters.testFilesCount++;
+  else if (fileType === 'source') counters.sourceFilesCount++;
+
+  preparedFiles.push({
+    projectId,
+    relativePath,
+    fileType,
+    language,
+    content,
+    contentHash: computeContentHash(content),
+    sizeBytes,
+  });
+}
+
 export async function uploadProjectFiles(req: AuthRequest, res: Response): Promise<void> {
   const { id } = req.params;
   const userId = req.user!.userId;
@@ -148,93 +249,103 @@ export async function uploadProjectFiles(req: AuthRequest, res: Response): Promi
     return;
   }
 
-  // Clear existing project files or update
-  await SourceFile.deleteMany({ projectId: project._id });
-
-  let sourceFilesCount = 0;
-  let testFilesCount = 0;
-  let totalFiles = 0;
-
-  const tempExtractBase = path.join(process.cwd(), 'temp', `upload_${project._id}_${Date.now()}`);
-  await fs.mkdir(tempExtractBase, { recursive: true });
+  // Containment root used to validate normalized archive paths before any persistence or disk write
+  const stagingRoot = path.join(process.cwd(), 'temp', `upload_${project._id}_${Date.now()}`);
 
   try {
+    const preparedFiles: PreparedSourceFile[] = [];
+    const seenPathsLower = new Set<string>();
+    const seenDirPathsLower = new Set<string>();
+    const counters = { sourceFilesCount: 0, testFilesCount: 0 };
+    let cumulativeBytes = 0;
+
+    // Validate and stage ALL uploaded archives/files strictly BEFORE clearing existing project files
     for (const file of allFiles) {
-      if (
-        file.mimetype === 'application/zip' ||
-        file.mimetype === 'application/x-zip-compressed' ||
-        file.originalname.endsWith('.zip')
-      ) {
-        // Handle ZIP extraction with strict zip-slip protection
-        const entries = validateAndExtractZip(file.buffer, tempExtractBase);
+      if (isZipUpload(file)) {
+        const remainingTotalBytes =
+          DEFAULT_ARCHIVE_LIMITS.maxTotalUncompressedBytes - cumulativeBytes;
+
+        const entries = validateAndExtractArchive(file.buffer, stagingRoot, {
+          maxTotalUncompressedBytes: Math.max(0, remainingTotalBytes),
+        });
 
         for (const entry of entries) {
+          cumulativeBytes += entry.size;
           if (!entry.isText) continue;
 
-          const content = entry.getData().toString('utf8');
-          const ext = path.extname(entry.entryName).toLowerCase();
-          const isTs = ext === '.ts' || ext === '.tsx';
-          const isJs = ext === '.js' || ext === '.jsx' || ext === '.mjs' || ext === '.cjs';
-
-          let fileType: 'source' | 'test' | 'config' | 'other' = 'other';
-          if (
-            entry.entryName.includes('.test.') ||
-            entry.entryName.includes('.spec.') ||
-            entry.entryName.includes('__tests__') ||
-            entry.entryName.includes('tests/')
-          ) {
-            fileType = 'test';
-            testFilesCount++;
-          } else if (isTs || isJs) {
-            fileType = 'source';
-            sourceFilesCount++;
-          } else if (entry.entryName.includes('config') || ext === '.json') {
-            fileType = 'config';
-          }
-
-          totalFiles++;
-
-          await SourceFile.create({
-            projectId: project._id,
-            relativePath: entry.entryName,
-            fileType,
-            language: isTs ? 'typescript' : 'javascript',
-            content,
-            contentHash: computeContentHash(content),
-            sizeBytes: entry.size,
-          });
+          registerValidatedSourceFile(
+            project._id as mongoose.Types.ObjectId,
+            entry.entryName,
+            entry.getData().toString('utf8'),
+            entry.size,
+            seenPathsLower,
+            seenDirPathsLower,
+            preparedFiles,
+            counters
+          );
         }
-      } else {
-        // Individual source file
-        const ext = path.extname(file.originalname).toLowerCase();
-        const isTs = ext === '.ts' || ext === '.tsx';
-        const isTest =
-          file.originalname.includes('.test.') ||
-          file.originalname.includes('.spec.');
-
-        const fileType = isTest ? 'test' : 'source';
-        if (isTest) testFilesCount++;
-        else sourceFilesCount++;
-        totalFiles++;
-
-        const contentStr = file.buffer.toString('utf8');
-        await SourceFile.create({
-          projectId: project._id,
-          relativePath: file.originalname,
-          fileType,
-          language: isTs ? 'typescript' : 'javascript',
-          content: contentStr,
-          contentHash: computeContentHash(contentStr),
-          sizeBytes: file.size,
-        });
+        continue;
       }
+
+      const rawSize = file.buffer?.length ?? file.size;
+      if (rawSize > DEFAULT_ARCHIVE_LIMITS.maxSingleFileBytes) {
+        throw new ArchiveValidationError(
+          `Uploaded file "${file.originalname}" exceeds maximum allowed file size (${DEFAULT_ARCHIVE_LIMITS.maxSingleFileBytes} bytes).`,
+          'FILE_TOO_LARGE'
+        );
+      }
+
+      cumulativeBytes += rawSize;
+      if (cumulativeBytes > DEFAULT_ARCHIVE_LIMITS.maxTotalUncompressedBytes) {
+        throw new ArchiveValidationError(
+          `Total uploaded payload exceeds maximum allowable size (${Math.round(DEFAULT_ARCHIVE_LIMITS.maxTotalUncompressedBytes / (1024 * 1024))}MB).`,
+          'ARCHIVE_TOO_LARGE'
+        );
+      }
+
+      const pathInfo = validateRelativeArchivePath(file.originalname, stagingRoot, {
+        isDirectory: false,
+      });
+
+      const ext = path.extname(pathInfo.cleanRelativePath).toLowerCase();
+      if (!ALLOWED_TEXT_EXTENSIONS.has(ext)) {
+        throw new ArchiveValidationError(
+          `Unsupported uploaded file extension for "${pathInfo.cleanRelativePath}".`,
+          'INVALID_ARCHIVE'
+        );
+      }
+
+      if (shouldIgnoreRelativePath(pathInfo.cleanRelativePath, pathInfo.segments)) {
+        continue;
+      }
+
+      registerValidatedSourceFile(
+        project._id as mongoose.Types.ObjectId,
+        pathInfo.cleanRelativePath,
+        file.buffer.toString('utf8'),
+        rawSize,
+        seenPathsLower,
+        seenDirPathsLower,
+        preparedFiles,
+        counters
+      );
     }
 
+    if (preparedFiles.length === 0) {
+      throw new ArchiveValidationError(
+        'Uploaded archive or files contained no supported source, test, or config files.',
+        'NO_SUPPORTED_FILES'
+      );
+    }
+
+    // Replace project files only after complete validation succeeds
+    await SourceFile.deleteMany({ projectId: project._id });
+    await SourceFile.insertMany(preparedFiles);
+
+    const totalFiles = preparedFiles.length;
+
     // Auto-detect framework
-    const packageJsonFile = await SourceFile.findOne({
-      projectId: project._id,
-      relativePath: /package\.json$/i,
-    });
+    const packageJsonFile = preparedFiles.find((f) => /^(?:.*\/)?package\.json$/i.test(f.relativePath));
 
     let detectedFramework: 'jest' | 'vitest' | 'custom' | 'unknown' = project.framework;
     if (packageJsonFile) {
@@ -243,29 +354,33 @@ export async function uploadProjectFiles(req: AuthRequest, res: Response): Promi
         const deps = { ...pkg.dependencies, ...pkg.devDependencies };
         if (deps.vitest) detectedFramework = 'vitest';
         else if (deps.jest) detectedFramework = 'jest';
-      } catch (e) {
+      } catch {
         // ignore JSON parse error in package.json
       }
     }
 
     project.stats.totalFiles = totalFiles;
-    project.stats.sourceFilesCount = sourceFilesCount;
-    project.stats.testFilesCount = testFilesCount;
+    project.stats.sourceFilesCount = counters.sourceFilesCount;
+    project.stats.testFilesCount = counters.testFilesCount;
     project.framework = detectedFramework;
     await project.save();
 
     res.status(200).json({
-      message: `Uploaded and processed ${totalFiles} files (${sourceFilesCount} source, ${testFilesCount} tests).`,
+      message: `Uploaded and processed ${totalFiles} files (${counters.sourceFilesCount} source, ${counters.testFilesCount} tests).`,
       stats: project.stats,
       framework: project.framework,
     });
-  } finally {
-    // Clean up temporary extraction folder
-    try {
-      await fs.rm(tempExtractBase, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup error
+  } catch (err: unknown) {
+    if (err instanceof ArchiveValidationError) {
+      res.status(err.statusCode).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
     }
+
+    const message = err instanceof Error ? err.message : 'Failed to process uploaded files.';
+    res.status(500).json({ error: message });
   }
 }
 
@@ -317,5 +432,3 @@ export async function updateProjectFile(req: AuthRequest, res: Response): Promis
 
   res.status(200).json({ message: 'File updated successfully', file });
 }
-
-
